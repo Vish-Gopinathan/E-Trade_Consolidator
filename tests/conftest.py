@@ -12,11 +12,11 @@ Tests are hermetic: they touch temporary files and nothing else.
 
 import pytest
 
-from portfolio.storage import db
+from portfolio.storage import db, prices
 
 
 @pytest.fixture(autouse=True)
-def never_touch_a_real_database(monkeypatch):
+def never_touch_a_real_database(monkeypatch, tmp_path):
     """
     Force local SQLite for every test in the suite.
 
@@ -26,5 +26,7 @@ def never_touch_a_real_database(monkeypatch):
     """
     monkeypatch.setattr(db, 'dsn', lambda: None)
     db.reset_cache()
+    # Building a portfolio reads splits from here; the real file is real holdings.
+    monkeypatch.setattr(prices, 'STORE_PATH', tmp_path / 'price_store.json')
     yield
     db.reset_cache()

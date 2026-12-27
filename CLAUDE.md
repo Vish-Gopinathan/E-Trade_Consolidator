@@ -99,8 +99,25 @@ of the edge, so the figure was eroding steadily rather than once.
 - Dedupe on `Transaction ID` (E\*TRADE's `transactionId`), falling back to a
   composite. **`Ref ID` is not a row id** — it identifies a transfer *pair*, so
   both legs share one and most rows have none.
+- A transaction fetched the day it happens appears to carry a temporary id that
+  changes overnight. `merge()` swaps in the final id, but only when the fetch
+  returns the new id and *no longer returns* the old one. Otherwise never
+  dedupe identical rows with different ids: two equal orders in a day are ordinary.
+  `suspected_duplicates()` reports them and the owner decides on Backfill, which
+  records the id via `exclude()`. The row stays, or a refresh would re-add it.
+- Trades are stored as quantity × price: buys positive, sells negative. That is
+  the opposite of a CSV export's cash effect. `add_manual()` normalises it.
 - Rows carry `account_id_key`, not just the display name. The accounts have been
   renamed; in an accumulating store a rename splits one account into two.
+
+### 5a. A partial fetch must say so
+
+`get_consolidated_transactions` returns what it could fetch and lists the windows
+that failed in `failures`. Pass that list and show it. `st.rerun()` erases
+warnings, so the refresh keeps them in `st.session_state._refresh_problems`.
+
+Likewise an empty Yahoo batch is an outage, not an answer: `prices.ensure` reports
+it as `fetch_failed` and must not mark those symbols `unavailable`.
 
 ### 6. Classification is derived, not stored
 
@@ -181,6 +198,12 @@ holdings, so today is exact by construction and any gap in the feed surfaces as 
 residual in the earliest dates. Do not switch to a forward walk: it would put the
 error on the most recent, most scrutinised numbers. Everything is on today's split
 basis.
+
+**Valuation date.** Returns run to `fetched_at`, never to today. Stored holdings
+are reopened for weeks, and measuring to today shrank the annual rate daily.
+
+**Splits** (`portfolio/splits.py`) for realised P&L come from the price store plus
+the ledger's own `SPLIT RATIO` rows, which survive a host losing its files.
 
 **Period returns** (`portfolio/periods.py`) are time-weighted, and that is the
 opposite choice from `returns.py` on purpose. XIRR counts *when* money was added

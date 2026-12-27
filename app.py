@@ -157,6 +157,9 @@ def _refresh_data(start_date, end_date) -> None:
     import time
 
     auth_tokens = st.session_state['auth_tokens']
+    # The refresh ends in st.rerun(), which wipes anything drawn on the way.
+    # Problems are collected here and shown after it.
+    problems = []
     timings, started = {}, time.monotonic()
 
     def done(label):
@@ -231,7 +234,7 @@ def _refresh_data(start_date, end_date) -> None:
         progress = st.progress(0.0, text='Starting…')
 
         try:
-            frames = []
+            frames, failures = [], []
             for index, account in enumerate(accounts):
                 label = getattr(account, 'accountName', None) or account.accountIdKey
 
@@ -243,9 +246,15 @@ def _refresh_data(start_date, end_date) -> None:
 
                 frames.append(etrade.get_consolidated_transactions(
                     accounts_obj, account.accountIdKey, fetch_start, end_date,
-                    account_label=label, on_progress=tick,
+                    account_label=label, on_progress=tick, failures=failures,
                 ))
             progress.progress(1.0, text='All accounts fetched')
+            if failures:
+                problems.append(
+                    f'**{len(failures)} transaction request(s) failed**, so transactions '
+                    'from these dates may be missing from every figure. Refresh again to '
+                    'fill them in:\n\n' + '\n'.join(f'- {f}' for f in failures)
+                )
 
             frames = [f for f in frames if not f.empty]
             fetched = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -263,15 +272,15 @@ def _refresh_data(start_date, end_date) -> None:
                 for a in accounts
             ])
             transactions = ledger.merge(fetched)
+            window = ledger.coverage()
 
         except Exception as exc:
             status.update(label='Failed to fetch transactions', state='error')
             st.error(f'Could not fetch transactions: {exc}')
             return
 
-        window = ledger.coverage()
         st.write(
-            f'✅ {len(fetched):,} fetched · {len(transactions):,} in ledger '
+            f'{"⚠️" if failures else "✅"} {len(fetched):,} fetched · {len(transactions):,} in ledger '
             f'({window["start"]} → {window["end"]})' + done('transactions')
         )
         if window['manual_rows']:
@@ -314,10 +323,15 @@ def _refresh_data(start_date, end_date) -> None:
                 f'⚠️ {needing_review} transfer(s) counted as external because the '
                 'counterparty account is unrecognised — resolve on Cash Flows'
             )
-        status.update(label='Portfolio data refreshed', state='complete', expanded=False)
+        status.update(
+            label='Refreshed, with some requests failing' if failures
+            else 'Portfolio data refreshed',
+            state='error' if failures else 'complete', expanded=False,
+        )
 
     st.session_state.portfolio = portfolio
     st.session_state.pop('_is_snapshot', None)
+    st.session_state.pop('_database_error', None)
 
     try:
         # Beside the ledger, so a host that loses its filesystem on restart can
@@ -328,7 +342,7 @@ def _refresh_data(start_date, end_date) -> None:
         )
     except Exception as exc:
         LOGGER.exception('holdings store write failed')
-        st.warning(f'Holdings could not be saved to the database: {exc}')
+        problems.append(f'Holdings could not be saved to the database: {exc}')
 
     try:
         cache.save_portfolio(portfolio)
@@ -336,8 +350,9 @@ def _refresh_data(start_date, end_date) -> None:
         # Previously a bare `except: pass`, so a portfolio that failed to cache
         # looked identical to one that saved — and vanished on the next restart.
         LOGGER.exception('portfolio cache write failed')
-        st.warning(f'Data loaded but could not be cached to disk: {exc}')
+        problems.append(f'Data loaded but could not be cached to disk: {exc}')
 
+    st.session_state._refresh_problems = problems
     st.rerun()
 
 
@@ -547,10 +562,13 @@ def _render_rebuild() -> None:
         return
 
     with st.expander('🧮 Rebuild from ledger'):
-        coverage = ledger.coverage()
+        # Read from the loaded portfolio, not the database. This runs on every
+        # rerun of every page, so a query here meant that an unreachable database
+        # took down the whole app, including the local fallback just loaded.
+        coverage = st.session_state.portfolio.get('transactions_coverage') or {}
         st.caption(
-            f'{coverage["rows"]:,} transaction(s) on record, '
-            f'{coverage["start"]} → {coverage["end"]}. Recomputes deposits, '
+            f'{coverage.get("rows", 0):,} transaction(s) when last loaded, '
+            f'{coverage.get("start") or "?"} → {coverage.get("end") or "?"}. Recomputes deposits, '
             'realised P&L and the reconciliation from the ledger. No E\\*TRADE '
             'connection needed, and holdings are left as they were.'
         )
@@ -563,6 +581,7 @@ def _render_rebuild() -> None:
                 st.error(f'Could not rebuild: {exc}')
             else:
                 st.session_state.portfolio = portfolio
+                st.session_state.pop('_database_error', None)
                 st.success('Rebuilt from the ledger.')
                 st.rerun()
 
@@ -595,7 +614,9 @@ def _load_stored_portfolio():
                 return build.rebuild_from_stored(), False
         except Exception as exc:
             LOGGER.exception('rebuild from the database failed')
-            st.warning(f'Could not read the stored portfolio: {exc}')
+            # Kept in session state so it survives reruns, and so the sidebar
+            # stops describing a local fallback as database contents.
+            st.session_state._database_error = str(exc).splitlines()[0]
 
     try:
         cached = cache.load_portfolio()
@@ -622,6 +643,17 @@ if 'portfolio' not in st.session_state:
 
 with st.sidebar:
     _render_sidebar()
+
+if st.session_state.get('_database_error'):
+    st.warning(
+        '**The database could not be reached**, so this is older data stored on '
+        'this machine, if there is any. Check that the database project is running, '
+        'then reload the page.\n\n'
+        f'`{st.session_state._database_error}`',
+        icon='⚠️',
+    )
+for _message in st.session_state.get('_refresh_problems', ()):
+    st.warning(_message, icon='⚠️')
 
 navigation = st.navigation({
     'Portfolio': [

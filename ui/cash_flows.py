@@ -237,7 +237,7 @@ with review_tab:
                             account_map_store.INTERNAL if choice == 'My own account'
                             else account_map_store.EXTERNAL,
                         )
-                        st.success('Saved. Refresh from E\\*TRADE to apply it to the figures.')
+                        st.success('Saved. Use **Rebuild from ledger** in the sidebar to apply it.')
                 st.markdown('---')
 
         if current_map:
@@ -246,6 +246,15 @@ with review_tab:
                     [{'Account': f'…{k}', 'Treated as': v} for k, v in sorted(current_map.items())]
                 )
                 st.dataframe(tagged, use_container_width=True, hide_index=True)
+                undo = st.selectbox(
+                    'Undo a tag', sorted(current_map), index=None,
+                    format_func=lambda k: f'Account ending {k}',
+                    placeholder='Choose an account',
+                )
+                if undo and st.button('Undo'):
+                    account_map_store.forget(undo)
+                    st.rerun()
                 st.caption(
-                    'To change one, tag it again from the list above after the next refresh.'
+                    'After undoing one, use **Rebuild from ledger** in the sidebar. '
+                    'The account then returns to the list above to be tagged again.'
                 )

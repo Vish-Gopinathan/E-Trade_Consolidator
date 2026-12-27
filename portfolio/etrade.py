@@ -398,7 +398,8 @@ def _fetch_window(accounts_obj, account_id_key, start, end) -> list:
 
 
 def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_date,
-                                  account_label=None, on_progress=None) -> pd.DataFrame:
+                                  account_label=None, on_progress=None,
+                                  failures=None) -> pd.DataFrame:
     """
     Fetch and classify one account's transactions over any date range.
 
@@ -423,6 +424,9 @@ def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_
             Defaults to the account id key.
         on_progress: Called as ``(done_windows, total_windows)`` after each
             window, so a long fetch can show progress that actually moves.
+        failures: A list to append a description of each window that could not be
+            fetched. The rest of the history is still returned, so a caller that
+            ignores this presents an incomplete history as a complete one.
     """
     if not isinstance(start_date, datetime.date):
         raise TypeError('start_date must be a datetime.date')
@@ -434,15 +438,21 @@ def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_
 
     raw_transactions = []
     for index, (chunk_start, chunk_end) in enumerate(windows, start=1):
-        try:
-            raw_transactions.extend(
-                _fetch_window(accounts_obj, account_id_key, chunk_start, chunk_end)
-            )
-        except Exception as exc:
-            LOGGER.warning(
-                'transaction fetch failed for %s %s–%s: %s',
-                account_id_key, chunk_start, chunk_end, exc,
-            )
+        for attempt in (1, 2):      # one retry: most failures are momentary
+            try:
+                raw_transactions.extend(
+                    _fetch_window(accounts_obj, account_id_key, chunk_start, chunk_end)
+                )
+                break
+            except Exception as exc:
+                LOGGER.warning(
+                    'transaction fetch failed for %s %s–%s (attempt %d): %s',
+                    account_id_key, chunk_start, chunk_end, attempt, exc,
+                )
+                if attempt == 2 and failures is not None:
+                    failures.append(
+                        f'{account_label or account_id_key}, {chunk_start} to {chunk_end}: {exc}'
+                    )
         if on_progress:
             on_progress(index, len(windows))
 
@@ -470,6 +480,8 @@ def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_
             'Transaction Type': t_type,
             'Category': classify.OTHER,
             'Account': label,
+            # The name above can be changed by the owner; this cannot.
+            'Account ID Key': account_id_key,
             'Ref ID': classify.parse_ref_id(description),
             'Counterparty': classify.parse_counterparty(description),
             # Kept as text and carried through so the ledger can dedupe on it.
@@ -554,7 +566,7 @@ def _trade_detail(accounts_obj, account_id_key, transaction, amount) -> dict:
 
 
 def get_all_consolidated_transactions(accounts_obj, active_accounts, start_date, end_date,
-                                      account_map=None) -> pd.DataFrame:
+                                      account_map=None, failures=None) -> pd.DataFrame:
     """
     Fetch every account's transactions and reconcile transfers across them.
 
@@ -565,6 +577,7 @@ def get_all_consolidated_transactions(accounts_obj, active_accounts, start_date,
     Args:
         account_map: User decisions from :mod:`portfolio.storage.accounts`,
             keyed by the counterparty's last 4 digits.
+        failures: As for :func:`get_consolidated_transactions`.
     """
     frames = []
     for _, account in active_accounts.iterrows():
@@ -574,6 +587,7 @@ def get_all_consolidated_transactions(accounts_obj, active_accounts, start_date,
             start_date,
             end_date,
             account_label=account.get('accountName') or account.get('accountId'),
+            failures=failures,
         ))
 
     frames = [f for f in frames if not f.empty]

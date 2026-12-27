@@ -4,7 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from portfolio.storage.thesis import STATUS_EMOJI, STATUS_OPTIONS, get, load_all, save_stock
-from ui.common import page_header, require_portfolio
+from ui.common import is_guest, page_header, require_portfolio
 
 page_header('Thesis Tracker', '🧠')
 
@@ -89,7 +89,9 @@ if selected:
     new_note = st.text_area('Add a note', placeholder='What changed? What did you observe?',
                             key=f'note_{selected}', height=80)
 
-    if st.button('Save', type='primary', key=f'save_{selected}'):
+    if is_guest():
+        st.info('Guest view — notes are read-only.')
+    elif st.button('Save', type='primary', key=f'save_{selected}'):
         updates = {
             'status': new_status,
             'thesis': new_thesis,

@@ -5,8 +5,8 @@ Idempotent. Transactions go through :func:`ledger.merge`, whose unique dedup key
 makes a repeat run insert nothing, so a partial migration is simply re-run.
 Holdings are snapshot semantics and are replaced wholesale.
 
-    .venv/bin/python scripts_migrate_to_remote.py --dry-run
-    .venv/bin/python scripts_migrate_to_remote.py
+    .venv/bin/python migrate_to_remote.py --dry-run
+    .venv/bin/python migrate_to_remote.py
 
 Reads SUPABASE_DB_URL from .env. Nothing is deleted locally: the SQLite file
 stays as a mirror, so an outage degrades to read-only rather than to nothing.
@@ -37,7 +37,8 @@ def main() -> int:
     db.dsn = lambda: None
     db.reset_cache()
     ledger._schema_ready.clear()
-    local_rows = ledger.load(seed=False)
+    local_rows = ledger.load(seed=False, include_excluded=True)
+    local_excluded = ledger.excluded_ids()
     local_holdings = holdings_store.load()
     local_coverage = ledger.coverage()
     db.dsn = real_dsn
@@ -60,6 +61,8 @@ def main() -> int:
     # target is empty, which is right for a normal refresh and wrong here — the
     # rows being copied are already the finished article. Dedup still applies.
     ledger._insert(local_rows, source=ledger.SOURCE_ETRADE)
+    for txn_id in local_excluded:
+        ledger.exclude(txn_id)
     remote = ledger.coverage()
 
     if local_holdings:

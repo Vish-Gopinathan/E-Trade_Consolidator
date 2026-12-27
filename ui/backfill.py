@@ -88,6 +88,44 @@ else:
             'opening positions as purchases is what closes it.'
         )
 
+# ── Sent twice ──
+#
+# E*TRADE has reported one purchase under two transaction ids. Nothing in the
+# rows says whether that is a repeat or a second identical order, so ask.
+
+if not read_only:
+    try:
+        everything = ledger.load(include_excluded=True)
+        excluded = set(ledger.excluded_ids())
+    except Exception as exc:
+        st.error(f'Could not check for duplicates: {exc}')
+        everything, excluded = pd.DataFrame(), set()
+    repeats = ledger.suspected_duplicates(everything)
+    if not repeats.empty:
+        st.subheader('Possible duplicates')
+        st.caption(
+            'These rows are identical except for E\\*TRADE\'s transaction id. If you made '
+            'only one of them, leave the other out. It stays on record and can be '
+            'counted again at any time.'
+        )
+        for row in repeats.to_dict('records'):
+            txn_id = row['Transaction ID']
+            left, right = st.columns([4, 1])
+            left.markdown(md(
+                f'{row["Date"]:%b %d, %Y} · {row["Transaction Type"]} '
+                f'{row["Symbol"] or row["Security Name"]} · {money(row["Total Value"])} · '
+                f'id {txn_id}' + (' · **left out**' if txn_id in excluded else '')
+            ))
+            is_out = txn_id in excluded
+            if right.button('Count it' if is_out else 'Leave out', key=f'dup_{txn_id}'):
+                try:
+                    (ledger.restore if is_out else ledger.exclude)(txn_id)
+                except Exception as exc:
+                    st.error(f'Could not save: {exc}')
+                else:
+                    st.rerun()
+        st.caption('Then use **Rebuild from ledger** in the sidebar to update the figures.')
+
 # ── Add rows ──────────────────────────────────────────────────────────────────
 
 st.subheader('Add missing history')
@@ -132,7 +170,9 @@ with tab_manual:
     st.caption(
         'One row per transaction. **Total Value** is the dollar amount and is the '
         'only field that must be filled — quantity and price help match a sale to '
-        'its purchase. Money in is positive; money out is negative.'
+        'its purchase. For deposits and dividends, money in is positive and money out '
+        'is negative. For **Bought** and **Sold** just enter the amount; the sign is '
+        'set for you.'
     )
     edited = st.data_editor(
         _BLANK, num_rows='dynamic', use_container_width=True, key='backfill_editor',
@@ -162,7 +202,7 @@ with tab_manual:
                 st.success(
                     f'Added {added} row(s).'
                     + (f' {skipped} already present and skipped.' if skipped else '')
-                    + ' Refresh from Overview to see the effect.'
+                    + ' Use **Rebuild from ledger** in the sidebar to see the effect.'
                 )
 
 with tab_csv:
@@ -201,7 +241,8 @@ with tab_csv:
                     else:
                         st.success(
                             f'Imported {added} row(s). '
-                            f'{len(parsed) - added} already present and skipped.'
+                            f'{len(parsed) - added} already present and skipped. '
+                            'Use **Rebuild from ledger** in the sidebar to see the effect.'
                         )
 
 with tab_existing:
@@ -209,11 +250,16 @@ with tab_existing:
         st.info('Not available in demo mode — this reads the real ledger.')
         manual = pd.DataFrame()
     else:
-        frame = ledger.load()
+        try:
+            frame = ledger.load()
+        except Exception as exc:
+            st.error(f'Could not read the ledger: {exc}')
+            frame = pd.DataFrame()
         manual = frame[frame['Source'].isin([ledger.SOURCE_MANUAL, ledger.SOURCE_CSV])] \
             if 'Source' in frame.columns else pd.DataFrame()
-    if manual.empty and not demo_mode:
-        st.info('Nothing entered by hand yet.')
+    if manual.empty:
+        if not demo_mode:
+            st.info('Nothing entered by hand yet.')
     else:
         st.caption(
             'Rows you added. E\\*TRADE rows are not listed here and cannot be edited — '

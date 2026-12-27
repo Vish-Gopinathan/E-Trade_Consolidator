@@ -11,8 +11,11 @@ Keyed by the last four digits, which is all E*TRADE reveals of a counterparty.
 """
 
 import json
+import logging
 
 from portfolio import paths
+
+LOGGER = logging.getLogger(__name__)
 
 MAP_PATH = paths.DATA_DIR / 'account_map.json'
 
@@ -26,7 +29,8 @@ def load() -> dict:
         return {}
     try:
         data = json.loads(MAP_PATH.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError) as exc:
+        LOGGER.warning('account map unreadable (%s); no transfers are tagged', exc)
         return {}
     return {str(k)[-4:]: v for k, v in data.items() if v in (INTERNAL, EXTERNAL)}
 

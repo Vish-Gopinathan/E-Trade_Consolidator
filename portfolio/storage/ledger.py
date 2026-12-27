@@ -121,7 +121,7 @@ def dedup_key(row: dict) -> str:
     the old cache keys on the composite; the *same* transaction fetched later
     keys on ``etrade:{id}``. Nothing stops both landing, and on the first real
     refresh after the ledger shipped that doubled the reported deposits.
-    :func:`_adopt_legacy` closes it: a row arriving with a transaction id first
+    :func:`_insert` closes it: a row arriving with a transaction id first
     looks for an existing id-less row describing the same event and claims it.
     """
     txn_id = _clean_text(row.get('Transaction ID'))
@@ -166,7 +166,7 @@ def _iso_date(value) -> str:
 
 # ── Reading ───────────────────────────────────────────────────────────────────
 
-def load(seed: bool = True) -> pd.DataFrame:
+def load(seed: bool = True, include_excluded: bool = False) -> pd.DataFrame:
     """
     Every transaction the ledger holds, newest first.
 
@@ -174,6 +174,8 @@ def load(seed: bool = True) -> pd.DataFrame:
     :func:`seed_from_stores`. That is not a convenience: those files are the only
     surviving copy of the rows that have already aged out of E*TRADE's window,
     and a refresh that merged before seeding would lose them permanently.
+
+    Rows marked with :func:`exclude` are left out unless ``include_excluded``.
     """
     if seed:
         seed_from_stores()
@@ -181,6 +183,9 @@ def load(seed: bool = True) -> pd.DataFrame:
         rows = connection.execute(
             'SELECT * FROM transactions ORDER BY date DESC'
         ).fetchall()
+        excluded = set() if include_excluded else set(_read_excluded(connection))
+    if excluded:
+        rows = [row for row in rows if row['txn_id'] not in excluded]
     return _rows_to_frame(rows)
 
 
@@ -247,7 +252,7 @@ def merge(new_rows, source: str = SOURCE_ETRADE) -> pd.DataFrame:
     and the pre-window rows in the old JSON stores would never be picked up.
     """
     seed_from_stores()
-    inserted = _insert(new_rows, source=source)
+    inserted = _insert(new_rows, source=source, is_fetch=source == SOURCE_ETRADE)
     if inserted:
         LOGGER.info('ledger: %d new row(s) from %s', inserted, source)
     return load(seed=False)
@@ -263,10 +268,82 @@ def add_manual(rows, source: str = SOURCE_MANUAL) -> int:
     """
     if source not in (SOURCE_MANUAL, SOURCE_CSV):
         raise ValueError(f'source must be {SOURCE_MANUAL!r} or {SOURCE_CSV!r}, got {source!r}')
-    return _insert(rows, source=source)
+    return _insert([_with_trade_sign(r) for r in _to_records(rows)], source=source)
 
 
-def _insert(rows, source: str) -> int:
+def _with_trade_sign(row: dict) -> dict:
+    """
+    Give a hand-entered or imported trade the ledger's sign convention.
+
+    E*TRADE trades are stored as quantity x price, with sells negative, so a buy
+    is *positive*. A CSV export records the cash effect instead: a buy is money
+    out, so negative. Stored as exported, a buy added cash to the rebuilt history.
+    """
+    sign = {'bought': 1, 'sold': -1}.get(_clean_text(row.get('Transaction Type')).lower())
+    if sign is None:
+        return row
+    row = dict(row)
+    for column in ('Quantity', 'Total Value'):
+        number = _as_float(row.get(column))
+        if number is not None:
+            row[column] = sign * abs(number)
+    return row
+
+
+# ── Rows E*TRADE sent twice ───────────────────────────────────────────────────
+
+#: Transaction ids left out of every figure, held in the ``meta`` table. The rows
+#: themselves stay: deleting one would only let the next refresh add it back.
+_META_EXCLUDED = 'excluded_transaction_ids'
+
+
+def excluded_ids() -> list:
+    """Transaction ids the owner has marked as duplicates."""
+    with _connect() as connection:
+        return _read_excluded(connection)
+
+
+def _read_excluded(connection) -> list:
+    row = connection.execute(
+        db.q('SELECT value FROM meta WHERE key = ?'), (_META_EXCLUDED,)).fetchone()
+    return list(json.loads(row['value']) or ()) if row else []
+
+
+def _write_excluded(connection, txn_ids) -> None:
+    connection.execute(
+        db.q('INSERT INTO meta (key, value) VALUES (?,?) '
+             'ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+        (_META_EXCLUDED, json.dumps(sorted(txn_ids))),
+    )
+
+
+def exclude(txn_id: str) -> None:
+    """Leave one transaction out of every figure, without deleting it."""
+    set_meta(_META_EXCLUDED, sorted({*excluded_ids(), str(txn_id)}))
+
+
+def restore(txn_id: str) -> None:
+    """Count an excluded transaction again."""
+    set_meta(_META_EXCLUDED, [i for i in excluded_ids() if i != str(txn_id)])
+
+
+def suspected_duplicates(frame: pd.DataFrame) -> pd.DataFrame:
+    """
+    Rows identical in everything but E*TRADE's transaction id.
+
+    Reported rather than removed: buying the same thing twice in a day is
+    ordinary, and only the owner can tell that from one trade sent twice.
+    """
+    if frame.empty:
+        return frame
+    columns = ['Date', 'Account', 'Transaction Type', 'Symbol', 'Quantity',
+               'Total Value', 'Security Name']
+    amounts = pd.to_numeric(frame['Total Value'], errors='coerce').fillna(0)
+    candidates = frame[frame['Transaction ID'].notna() & (amounts != 0)]
+    return candidates[candidates.duplicated(columns, keep=False)].sort_values(columns[:4])
+
+
+def _insert(rows, source: str, is_fetch: bool = False) -> int:
     """
     Insert rows, skipping anything already accounted for.
 
@@ -278,6 +355,9 @@ def _insert(rows, source: str) -> int:
     Rows accepted during this call join the in-memory set immediately, so a
     batch containing its own duplicates behaves exactly as if the rows had
     arrived one at a time.
+
+    ``is_fetch`` says these rows are what E*TRADE returns now, which makes an id
+    *missing* from them meaningful — see :func:`_superseded`.
     """
     records = _to_records(rows)
     if not records:
@@ -291,26 +371,45 @@ def _insert(rows, source: str) -> int:
         existing = [
             dict(r) for r in connection.execute(
                 'SELECT id, txn_id, dedup_key, account_name, date, symbol, '
-                'quantity, total_value FROM transactions'
+                'quantity, total_value, account_id_key, txn_type, source, created_at '
+                'FROM transactions'
             ).fetchall()
         ]
         known_ids = {r['txn_id'] for r in existing if r['txn_id']}
+        keyless = {r['txn_id']: r['id'] for r in existing
+                   if r['txn_id'] and not r['account_id_key']}
         known_keys = {r['dedup_key'] for r in existing}
 
-        payload, adoptions = [], []
+        payload, adoptions, account_keys = [], [], []
+        excluded = set(_read_excluded(connection))
+        returned = {_clean_text(r.get('Transaction ID')) for r in records} if is_fetch else set()
+        provisional = [
+            r for r in existing
+            if is_fetch and r['txn_id'] not in returned | excluded and _is_provisional(r)
+        ]
         for row in records:
             key = dedup_key(row)
             txn_id = _clean_text(row.get('Transaction ID')) or None
 
+            account_key = _clean_text(row.get('Account ID Key')) or None
+
             if txn_id:
+                if account_key and txn_id in keyless:
+                    # Stored before the account's permanent id was captured.
+                    account_keys.append((account_key, keyless.pop(txn_id)))
                 if txn_id in known_ids:
                     continue                      # already here under its own id
-                twin = _match(existing, row, id_less_only=True)
+                twin = (_match(existing, row, id_less_only=True)
+                        or _superseded(provisional, row))
                 if twin is not None:
                     # Claim the id-less row rather than adding a second copy of
                     # the same money, and stop it being claimed twice.
                     adoptions.append((txn_id, f'etrade:{txn_id}', twin['id']))
+                    known_ids.discard(twin['txn_id'])
+                    provisional = [r for r in provisional if r is not twin]
                     twin['txn_id'] = txn_id
+                    if account_key and twin['id'] is not None and not twin['account_id_key']:
+                        account_keys.append((account_key, twin['id']))
                     known_ids.add(txn_id)
                     continue
             else:
@@ -327,7 +426,7 @@ def _insert(rows, source: str) -> int:
                 _clean_text(row.get('Transaction Type')) or None,
                 _clean_text(row.get('Category')) or None,
                 _clean_text(row.get('Account')) or None,
-                _clean_text(row.get('Account ID Key')) or None,
+                account_key,
                 _clean_text(row.get('Account Last4')) or None,
                 _clean_text(row.get('Ref ID')) or None,
                 _clean_text(row.get('Counterparty')) or None,
@@ -344,13 +443,36 @@ def _insert(rows, source: str) -> int:
                 'id': None, 'txn_id': txn_id, 'dedup_key': key,
                 'account_name': values[10], 'date': values[2], 'symbol': values[4],
                 'quantity': values[5], 'total_value': values[7],
+                'account_id_key': account_key, 'txn_type': values[8],
+                'source': values[15], 'created_at': now,
             })
+
+        # Both copies already stored, from before the swap above existed. Leave the
+        # temporary one out, unless the owner has already left out the other.
+        stale = []
+        for row in records if provisional else ():
+            txn_id = _clean_text(row.get('Transaction ID'))
+            if any(txn_id == new_id for new_id, _, _ in adoptions) or txn_id in excluded:
+                continue
+            twin = _superseded(provisional, row)
+            if twin is not None:
+                provisional = [r for r in provisional if r is not twin]
+                stale.append(twin['txn_id'])
+        if stale:
+            LOGGER.info('ledger: leaving out temporary id(s) %s', ', '.join(stale))
+            _write_excluded(connection, excluded | set(stale))
 
         if adoptions:
             db.executemany(
                 connection,
                 db.q('UPDATE transactions SET txn_id = ?, dedup_key = ? WHERE id = ?'),
                 adoptions,
+            )
+        if account_keys:
+            db.executemany(
+                connection,
+                db.q('UPDATE transactions SET account_id_key = ? WHERE id = ?'),
+                account_keys,
             )
         if payload:
             # ON CONFLICT DO NOTHING rather than SQLite's INSERT OR IGNORE: both
@@ -371,13 +493,49 @@ def _insert(rows, source: str) -> int:
     return len(payload)
 
 
+def _is_provisional(stored) -> bool:
+    """
+    Whether a row was stored so soon after it happened that its id may change.
+
+    E*TRADE appears to give a transaction a temporary id on the day it happens
+    and a final one overnight. One day of slack because a host's clock runs on
+    UTC, where an evening refresh is already tomorrow.
+    """
+    if stored['source'] != SOURCE_ETRADE or not stored['txn_id']:
+        return False
+    age = pd.Timestamp(stored['created_at'][:10]) - pd.Timestamp(stored['date'])
+    return age.days <= 1
+
+
+def _superseded(provisional, row):
+    """
+    The temporary copy that ``row`` is the final version of, or None.
+
+    ``provisional`` holds only rows E*TRADE has *stopped returning*. That is what
+    separates one trade under a new id from two identical orders: both of those
+    are still returned. Everything but the id must match, including the date.
+    """
+    candidates = [
+        r for r in provisional
+        if r['date'] == _iso_date(row.get('Date'))
+        and _clean_text(r['txn_type']) == _clean_text(row.get('Transaction Type'))
+    ]
+    return _match(candidates, row, id_less_only=False)
+
+
 def _match(existing, row, id_less_only: bool):
     """
     The stored row describing the same event as ``row``, or None.
 
-    In-memory twin of the SQL matcher, so a batch costs one read rather than one
-    query per row. The comparison rules are shared with :func:`_same_event`.
+    Matching is tolerant on date and amount, which legitimately drift between a
+    statement, a hand-typed note and the API, but strict on account, symbol,
+    quantity and direction.
+
+    **Zero-dollar rows are never matched.** An in-kind transfer and an IRA
+    tax-year marker both post $0.00 with no symbol and no quantity, so only the
+    description separates them, which the composite key already covers.
     """
+    account_key = _clean_text(row.get('Account ID Key'))
     account, date, symbol, quantity, amount = _row_identity(row)
     if abs(amount or 0.0) < 0.005:
         return None
@@ -385,7 +543,8 @@ def _match(existing, row, id_less_only: bool):
     for candidate in existing:
         if id_less_only and candidate['txn_id']:
             continue
-        if (candidate['account_name'] or '') != (account or ''):
+        same_key = account_key and candidate['account_id_key'] == account_key
+        if not same_key and (candidate['account_name'] or '') != (account or ''):
             continue
         if not (low <= (candidate['date'] or '') <= high):
             continue
@@ -402,6 +561,13 @@ def _same_event(candidate, symbol, quantity, amount) -> bool:
     if (quantity is None) != (theirs is None):
         return False
     if quantity is not None and abs(abs(quantity) - abs(theirs)) > 1e-6:
+        return False
+    # Opposite directions are two events: a deposit and an equal withdrawal days
+    # apart, or a same-price round trip. Ignoring the sign dropped the second.
+    # A trade's direction is its quantity's: old rows carry either sign of amount.
+    ours, other = ((amount or 0.0, candidate['total_value'] or 0.0)
+                   if quantity is None else (quantity, theirs))
+    if ours * other < 0:
         return False
     return abs(abs(amount or 0.0) - abs(candidate['total_value'] or 0.0)) <= _AMOUNT_SLACK
 
@@ -432,51 +598,8 @@ def _date_window(date: str) -> tuple:
     return (anchor - slack).strftime('%Y-%m-%d'), (anchor + slack).strftime('%Y-%m-%d')
 
 
-def _economic_twin(connection, account, date, symbol, quantity, amount, id_less_only: bool):
-    """
-    An existing row describing the same event, or None.
-
-    Matching is deliberately tolerant on date and amount but strict on account,
-    symbol and quantity. Those three make a trade unmistakable; date and amount
-    are exactly the fields that legitimately drift between a statement, a
-    hand-typed note and the API.
-
-    **Zero-dollar rows are never matched.** An in-kind security transfer and an
-    IRA tax-year marker both post $0.00 with no symbol and no quantity, so they
-    are indistinguishable on these fields — six of them can share one date and
-    account. What separates them is the description, which the composite dedup
-    key already covers. They move no money, so a duplicate cannot distort a
-    total, whereas collapsing them loses the record of what happened.
-    """
-    if abs(amount or 0.0) < 0.005:
-        return None
-
-    candidates = connection.execute(
-        db.q(f"""
-        SELECT id, total_value, quantity, symbol, txn_id FROM transactions
-        WHERE account_name IS ?
-          AND date BETWEEN ? AND ?
-          {'AND txn_id IS NULL' if id_less_only else ''}
-        """),
-        (account or None, *_date_window(date)),
-    ).fetchall()
-
-    for candidate in candidates:
-        if _clean_text(candidate['symbol']) != _clean_text(symbol):
-            continue
-        theirs = candidate['quantity']
-        if (quantity is None) != (theirs is None):
-            continue
-        if quantity is not None and abs(abs(quantity) - abs(theirs)) > 1e-6:
-            continue
-        if abs(abs(amount or 0.0) - abs(candidate['total_value'] or 0.0)) > _AMOUNT_SLACK:
-            continue
-        return candidate
-    return None
-
-
 def _row_identity(row: dict) -> tuple:
-    """The fields :func:`_economic_twin` compares, pulled off an incoming row."""
+    """The fields :func:`_match` compares, pulled off an incoming row."""
     return (
         _clean_text(row.get('Account')),
         _iso_date(row.get('Date')),
@@ -484,52 +607,6 @@ def _row_identity(row: dict) -> tuple:
         _as_float(row.get('Quantity')),
         _as_float(row.get('Total Value')) or 0.0,
     )
-
-
-def _adopt_legacy(connection, row: dict, txn_id: str) -> bool:
-    """
-    Claim an existing id-less row for the same event, so it is not duplicated.
-
-    Returns True when the caller must **not** insert — either because this
-    transaction id is already stored, or because an id-less row describing the
-    same event has just been updated to carry it.
-
-    Only id-less rows are claimed. Two genuinely distinct transactions can look
-    economically identical — the same stock bought twice in a day — and E*TRADE
-    distinguishes them by id, so a row that already has one is left alone.
-    """
-    if connection.execute(
-        db.q('SELECT 1 FROM transactions WHERE txn_id = ?'), (txn_id,)
-    ).fetchone():
-        return True     # already here under its own id; nothing to claim
-
-    twin = _economic_twin(connection, *_row_identity(row), id_less_only=True)
-    if twin is None:
-        return False
-
-    # Take the broker's id, but leave `source` alone: a hand-entered row stays
-    # visibly hand-entered even once E*TRADE starts serving the same event.
-    connection.execute(
-        db.q('UPDATE transactions SET txn_id = ?, dedup_key = ? WHERE id = ?'),
-        (txn_id, f'etrade:{txn_id}', twin['id']),
-    )
-    return True
-
-
-def _already_present(connection, row: dict) -> bool:
-    """
-    Whether an id-less incoming row is already accounted for.
-
-    The mirror of :func:`_adopt_legacy`. A hand-entered or imported row has no
-    id to match on, so it is compared economically against everything already
-    stored — including rows that *do* carry an id. Without this, backfilling a
-    period E*TRADE later starts serving would count the same money twice.
-
-    When two entries genuinely are indistinguishable this errs towards not
-    adding the second. Under-adding is visible — the backfill page reports what
-    it skipped — whereas double-counted money is not.
-    """
-    return _economic_twin(connection, *_row_identity(row), id_less_only=False) is not None
 
 
 def _to_records(rows) -> list:
@@ -556,7 +633,7 @@ def reconcile_duplicates(dry_run: bool = True) -> dict:
     """
     Collapse id-less rows that a later fetch has since supplied with an id.
 
-    Repairs ledgers written before :func:`_adopt_legacy` existed, when a seeded
+    Repairs ledgers written before :func:`_insert` claimed id-less rows, when a seeded
     row and its freshly fetched twin keyed differently and both survived. Safe to
     re-run: once a pair is collapsed there is nothing left to match.
 
@@ -611,21 +688,10 @@ def _find_fresh_twin(connection, row):
         (row['account_name'], *_date_window(row['date'])),
     ).fetchall()
 
-    quantity = row['quantity']
-    amount = row['total_value'] or 0.0
     for candidate in candidates:
-        if _clean_text(candidate['symbol']) != _clean_text(row['symbol']):
-            continue
-        if (quantity is None) != (candidate['quantity'] is None):
-            continue
-        if quantity is not None and abs(abs(quantity) - abs(candidate['quantity'])) > 1e-6:
-            continue
-        if abs(abs(amount) - abs(candidate['total_value'] or 0.0)) > _AMOUNT_SLACK:
-            continue
-        return candidate
+        if _same_event(candidate, row['symbol'], row['quantity'], row['total_value']):
+            return candidate
     return None
-
-
 
 
 def update_row(ledger_id: int, **fields) -> None:
