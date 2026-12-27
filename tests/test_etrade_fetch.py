@@ -140,10 +140,12 @@ def test_paging_stops_when_the_marker_does_not_advance():
                 'marker': 'same', 'moreTransactions': 'true',
             }}
 
-    fake = StuckAccounts()
+    fake, failures = StuckAccounts(), []
     etrade.get_consolidated_transactions(
-        fake, 'KEY', datetime.date(2026, 1, 1), datetime.date(2026, 1, 20))
-    assert len(fake.list_calls) == 2      # first page, then the repeat, then stop
+        fake, 'KEY', datetime.date(2026, 1, 1), datetime.date(2026, 1, 20), failures=failures)
+    # Two requests per range, and 20 days can be halved into at most 39 ranges.
+    assert len(fake.list_calls) <= 2 * 39
+    assert failures, 'it claimed there was more, so stopping short must be reported'
 
 
 def test_a_single_unwrapped_transaction_is_handled():

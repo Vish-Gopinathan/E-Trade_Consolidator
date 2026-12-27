@@ -247,3 +247,61 @@ def test_the_repair_never_removes_both_copies():
     ledger.exclude('final')
     ledger.merge([_buy('final')])
     assert _ids() == ['temporary']
+
+
+# ── Full pages with no marker ─────────────────────────────────────────────────
+
+class CappedAccounts:
+    """Returns the newest 50 rows of a window and no marker, as seen live."""
+
+    def __init__(self, days, says_more=False):
+        self.days, self.says_more = days, says_more
+
+    def list_transactions(self, key, start, end, **kwargs):
+        inside = [(i, d) for i, d in enumerate(self.days, start=1) if start <= d <= end]
+        body = {'Transaction': [
+            {'transactionId': i, 'transactionDate': int(pd.Timestamp(d).timestamp() * 1000),
+             'transactionType': 'Dividend', 'description': 'AAA', 'amount': 1.0}
+            for i, d in reversed(inside)][:50]}
+        if self.says_more:
+            body['moreTransactions'] = len(inside) > 50
+        return {'TransactionListResponse': body}
+
+
+FIRST = datetime.date(2026, 1, 1)
+
+
+@pytest.mark.parametrize('says_more', [False, True])
+def test_a_full_page_without_a_marker_is_split_until_complete(says_more):
+    days = sorted(FIRST + datetime.timedelta(days=i % 60) for i in range(130))
+    failures = []
+    frame = etrade.get_consolidated_transactions(
+        CappedAccounts(days, says_more), 'key', FIRST, FIRST + datetime.timedelta(days=80),
+        failures=failures)
+    assert len(frame) == frame['Transaction ID'].nunique() == 130 and not failures
+
+
+def test_a_day_that_cannot_be_split_further_is_reported():
+    failures = []
+    etrade.get_consolidated_transactions(
+        CappedAccounts([FIRST] * 60), 'key', FIRST, FIRST + datetime.timedelta(days=5),
+        account_label='IRA', failures=failures)
+    assert len(failures) == 1 and 'IRA, 2026-01-01' in failures[0]
+
+
+def test_fractional_shares_are_not_rounded_to_cents():
+    held = etrade.consolidate_holdings(pd.DataFrame([{
+        'Symbol': 'AAA', 'Symbol Description': 'Alpha', 'Current Price': 10.0, 'Quantity': 7.123,
+        'Date Acquired': pd.Timestamp('2025-01-02'), 'Total Cost': 50.0, 'Market Value': 71.23}]))
+    assert held['Quantity'].iloc[0] == 7.123
+
+
+@pytest.mark.parametrize('held, flagged', [(7.12, []), (6.0, ['AAA'])])
+def test_a_rounding_difference_is_not_a_missing_trade(held, flagged):
+    trades = pd.DataFrame([_row(pd.Timestamp('2026-01-05'), 71.23, 'Bought', 'AAA',
+                                Symbol='AAA', Quantity=7.123, Category='Trade')])
+    portfolio = {'holdings': _holding('AAA', 'ALPHA', held), 'transactions': trades,
+                 'fetched_at': '2026-01-09'}
+    result = history.reconstruct(portfolio, trades, prices.load(), datetime.date(2026, 1, 2),
+                                 datetime.date(2026, 1, 9), prices)
+    assert result.diagnostics['negative_share_symbols'] == flagged

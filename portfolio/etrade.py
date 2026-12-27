@@ -246,7 +246,10 @@ def consolidate_holdings(df: pd.DataFrame, cash: float = 0) -> pd.DataFrame:
         consolidated['Market Value'] / total_value * 100 if total_value else 0
     )
 
-    for column in ('Quantity', 'Price Paid', 'Total Cost', 'Market Value',
+    # Shares keep their fractions. Rounded to cents like the money columns, a
+    # fractional holding no longer equalled its purchases and looked oversold.
+    consolidated['Quantity'] = consolidated['Quantity'].round(6)
+    for column in ('Price Paid', 'Total Cost', 'Market Value',
                    'Total Gain', 'Total Gain %', 'Percent of Portfolio'):
         consolidated[column] = consolidated[column].round(2)
 
@@ -364,7 +367,7 @@ def _date_chunks(start_date, end_date, chunk_days=_WINDOW_DAYS):
         current = chunk_end + datetime.timedelta(days=1)
 
 
-def _fetch_window(accounts_obj, account_id_key, start, end) -> list:
+def _fetch_window(accounts_obj, account_id_key, start, end, truncated=None) -> list:
     """
     Every transaction in one date window, following pagination to the end.
 
@@ -372,8 +375,14 @@ def _fetch_window(accounts_obj, account_id_key, start, end) -> list:
     The previous version took the first page and discarded the rest, so any busy
     quarter silently lost transactions — and a missing trade does not announce
     itself, it just makes the numbers slightly wrong.
+
+    **The marker is not trusted to be there.** A live refresh returned exactly 50
+    rows for a window known to hold 61, with nothing raised. So a window that
+    ends on a full page, or says there is more without saying how to get it, is
+    split in half and asked for again. A single day that still will not fit is
+    added to ``truncated``.
     """
-    collected, marker, seen_markers = [], None, set()
+    collected, marker, seen_markers, complete = [], None, set(), False
 
     for _ in range(_MAX_PAGES):
         response = accounts_obj.list_transactions(
@@ -391,10 +400,22 @@ def _fetch_window(accounts_obj, account_id_key, start, end) -> list:
         # Stop unless there is genuinely another page *and* the marker moved —
         # a repeated marker would otherwise re-fetch the same page forever.
         if not more or not marker or marker in seen_markers:
+            complete = not more and len(page) < _PAGE_SIZE
             break
         seen_markers.add(marker)
 
-    return collected
+    if complete:
+        return collected
+    if start >= end:
+        if truncated is not None:
+            truncated.append(start)
+        return collected
+    middle = start + (end - start) // 2
+    return (
+        _fetch_window(accounts_obj, account_id_key, start, middle, truncated)
+        + _fetch_window(accounts_obj, account_id_key,
+                        middle + datetime.timedelta(days=1), end, truncated)
+    )
 
 
 def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_date,
@@ -439,10 +460,14 @@ def get_consolidated_transactions(accounts_obj, account_id_key, start_date, end_
     raw_transactions = []
     for index, (chunk_start, chunk_end) in enumerate(windows, start=1):
         for attempt in (1, 2):      # one retry: most failures are momentary
+            truncated = []
             try:
-                raw_transactions.extend(
-                    _fetch_window(accounts_obj, account_id_key, chunk_start, chunk_end)
-                )
+                raw_transactions.extend(_fetch_window(
+                    accounts_obj, account_id_key, chunk_start, chunk_end, truncated))
+                if failures is not None:
+                    failures.extend(
+                        f'{account_label or account_id_key}, {day}: more transactions than '
+                        'E\\*TRADE returned' for day in truncated)
                 break
             except Exception as exc:
                 LOGGER.warning(
