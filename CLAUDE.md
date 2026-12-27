@@ -156,6 +156,10 @@ massaging the formula would have hidden a real failure mode.
   source; calling it per trade added 215 round trips on a real account.
 - Sells come back with negative quantity.
 
+- The paging marker is not reliable: a live window came back with exactly 50 of 61
+  rows and no error. `_fetch_window` splits any window that ends on a full page.
+- Quantities can be fractional to three decimals. Never round them to cents.
+
 ### yfinance (`portfolio/storage/earnings.py`, `prices.py`, `portfolio/market.py`)
 
 - `get_earnings_dates()` needs **lxml** and raises `ImportError` without it. That

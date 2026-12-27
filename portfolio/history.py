@@ -32,6 +32,10 @@ import pandas as pd
 
 CASH_SYMBOL = 'CASH'
 
+#: Share differences up to this are rounding between two sources, not missing
+#: trades. Stored holdings have been rounded to two decimals.
+SHARE_TOLERANCE = 0.006
+
 
 @dataclass
 class HistoryResult:
@@ -303,7 +307,7 @@ def _diagnose(shares_full, shares_win, prices, values, holdings_df, walk_index) 
     #    if the feed covers the whole life of the account. Anything else means
     #    shares existed beforehand, or transactions are missing.
     first = shares_full.iloc[0]
-    residual = first[first.abs() > 1e-6]
+    residual = first[first.abs() > SHARE_TOLERANCE]
     diag['residual_shares'] = residual.sort_values(ascending=False)
 
     # 2. Symbols we could never price, among those actually held in the window
@@ -319,7 +323,7 @@ def _diagnose(shares_full, shares_win, prices, values, holdings_df, walk_index) 
     diag['partial_price_symbols'] = sorted(any_missing[any_missing].index.tolist())
 
     # 4. Negative share counts — impossible in reality, so a data-quality flag
-    neg = (shares_full < -1e-6).any()
+    neg = (shares_full < -SHARE_TOLERANCE).any()
     diag['negative_share_symbols'] = sorted(neg[neg].index.tolist())
 
     # 5. Reconciliation against the live snapshot — only meaningful when the
