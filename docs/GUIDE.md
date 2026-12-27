@@ -82,6 +82,8 @@ The same pages against fictional holdings with live prices. Thesis notes go to a
 separate file, so the demo cannot overwrite real ones.
 
 **CLI** — `python cli.py [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--output-dir DIR]`
+(the dates limit what is fetched; the report covers the whole ledger, like the
+dashboard, and the exit code is 2 if part of the fetch failed)
 
 Writes `portfolio_consolidated_<date>.xlsx` and `portfolio_analytics_<date>.xlsx`,
 and prints a summary. `--verbose` logs every classification decision.

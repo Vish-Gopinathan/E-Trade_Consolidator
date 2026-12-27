@@ -21,6 +21,7 @@ still needs them.
 """
 
 import json
+import logging
 from datetime import date, timedelta
 
 import pandas as pd
@@ -28,10 +29,13 @@ import yfinance as yf
 
 from portfolio import paths
 
+LOGGER = logging.getLogger(__name__)
+
 STORE_PATH = paths.DATA_DIR / 'price_store.json'
 
 _BATCH = 20            # tickers per yfinance download call
 _RETRY_MISSING_DAYS = 7  # how long before re-trying a symbol yfinance had no data for
+_RETRY_KNOWN_DAYS = 1    # the same, for one that has returned data before
 
 # Keywords that reclassify an ETF/trust into a more useful asset bucket
 _CRYPTO_HINTS = ('bitcoin', 'ethereum', 'crypto', 'solana', 'blockchain trust')
@@ -44,7 +48,8 @@ def load() -> dict:
     if STORE_PATH.exists():
         try:
             store = json.loads(STORE_PATH.read_text())
-        except Exception:
+        except (json.JSONDecodeError, OSError) as exc:
+            LOGGER.warning('price store unreadable (%s); starting fresh', exc)
             store = {}
     else:
         store = {}
@@ -57,7 +62,8 @@ def load() -> dict:
 
 def save(store: dict):
     STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STORE_PATH.write_text(json.dumps(store, separators=(',', ':')))
+    kept = {k: v for k, v in store.items() if k != 'fetch_failed'}
+    STORE_PATH.write_text(json.dumps(kept, separators=(',', ':')))
 
 
 def clear():
@@ -158,10 +164,15 @@ def ensure(symbols, start: date, end: date, progress=None, force: bool = False) 
         progress: optional callable(fraction, message) for UI feedback.
         force: refetch even when coverage looks complete.
 
-    Returns the loaded store dict (already saved to disk).
+    Returns the loaded store dict (already saved to disk). Its ``fetch_failed``
+    key lists symbols whose download failed on this call. That is kept apart from
+    ``unavailable``, which means the source answered and had nothing: recording
+    an outage there stopped every affected symbol updating for a week, with the
+    last price carried forward as if it were current.
     """
     symbols = [s for s in dict.fromkeys(symbols) if s]
     store = load()
+    store['fetch_failed'] = []
     today = date.today()
 
     todo = []
@@ -171,8 +182,9 @@ def ensure(symbols, start: date, end: date, progress=None, force: bool = False) 
             continue
         last_miss = store['unavailable'].get(sym)
         if last_miss:
+            wait = _RETRY_KNOWN_DAYS if store['prices'].get(sym) else _RETRY_MISSING_DAYS
             try:
-                if (today - date.fromisoformat(last_miss)).days < _RETRY_MISSING_DAYS:
+                if (today - date.fromisoformat(last_miss)).days < wait:
                     continue
             except ValueError:
                 pass
@@ -197,8 +209,16 @@ def ensure(symbols, start: date, end: date, progress=None, force: bool = False) 
                 progress(done / total, f'Fetching prices — {", ".join(batch[:4])}…')
             try:
                 fetched = _download(batch, s, e)
-            except Exception:
+            except Exception as exc:
+                LOGGER.warning('price download failed for %s: %s', ', '.join(batch), exc)
                 fetched = {}
+
+            if not fetched:
+                # Nothing at all came back. yfinance reports an outage this way
+                # rather than raising, so it says nothing about these symbols.
+                store['fetch_failed'].extend(batch)
+                done += len(batch)
+                continue
 
             for sym in batch:
                 sub = fetched.get(sym)
@@ -245,8 +265,11 @@ def ensure_metadata(symbols, progress=None) -> dict:
         info = {}
         try:
             info = yf.Ticker(sym).get_info() or {}
-        except Exception:
-            info = {}
+        except Exception as exc:
+            # Not stored, so it is asked for again. A blank entry written here
+            # left the symbol unclassified for good.
+            LOGGER.warning('metadata fetch failed for %s: %s', sym, exc)
+            continue
         name = info.get('longName') or info.get('shortName') or ''
         quote_type = (info.get('quoteType') or '').upper()
         store['meta'][sym] = {

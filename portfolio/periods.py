@@ -320,20 +320,29 @@ def trailing_windows(anchor: date) -> list:
     """
     ``(label, start_date)`` for the standard trailing periods, longest last.
 
+    ``start_date`` is the first day *inside* the window, and the return is
+    measured from the close before it. So a month ending 14 August starts on 15
+    July and is measured from the 14 July close. Starting it on the 14th measured
+    from the 13th, which made every trailing period a day too long.
+
     Calendar offsets rather than fixed day counts: "3 months" ending on 31 May
-    starts on 28 February, not 91 days earlier. The difference is a couple of
+    is measured from 28 February, not 91 days earlier. The difference is a couple of
     days of return, which is enough to make a figure quoted here disagree with
     one quoted anywhere else.
     """
     stamp = pd.Timestamp(anchor).normalize()
+
+    def after(**offset):
+        return (stamp - pd.DateOffset(**offset) + pd.Timedelta(days=1)).date()
+
     return [
-        ('1 month', (stamp - pd.DateOffset(months=1)).date()),
-        ('3 months', (stamp - pd.DateOffset(months=3)).date()),
-        ('6 months', (stamp - pd.DateOffset(months=6)).date()),
+        ('1 month', after(months=1)),
+        ('3 months', after(months=3)),
+        ('6 months', after(months=6)),
         ('Year to date', date(anchor.year, 1, 1)),
-        ('1 year', (stamp - pd.DateOffset(years=1)).date()),
-        ('3 years', (stamp - pd.DateOffset(years=3)).date()),
-        ('5 years', (stamp - pd.DateOffset(years=5)).date()),
+        ('1 year', after(years=1)),
+        ('3 years', after(years=3)),
+        ('5 years', after(years=5)),
     ]
 
 

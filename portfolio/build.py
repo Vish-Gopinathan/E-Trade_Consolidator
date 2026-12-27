@@ -19,9 +19,10 @@ import logging
 
 import pandas as pd
 
-from portfolio import analytics, classify, etrade, schema
+from portfolio import analytics, classify, etrade
+from portfolio import splits as split_history
 from portfolio.storage import accounts as account_map_store
-from portfolio.storage import ledger
+from portfolio.storage import ledger, prices
 
 LOGGER = logging.getLogger(__name__)
 
@@ -40,8 +41,8 @@ def build_portfolio(holdings, transactions=None, cash=0.0, reported_total=None,
             show the drift between it and positions plus cash.
         account_balances: Per-account balances, minus the raw payload.
         fetched_at: ISO timestamp. Defaults to now.
-        splits: ``{symbol: ratios}`` for realised P&L. Optional — absent, every
-            split factor is 1.0, which is correct for anything that has not split.
+        splits: ``{symbol: ratios}`` for realised P&L. Defaults to what the price
+            store and the ledger's own split rows say — see :mod:`portfolio.splits`.
 
     Returns:
         The dict the pages read, keyed as ``holdings``, ``transactions``,
@@ -54,7 +55,14 @@ def build_portfolio(holdings, transactions=None, cash=0.0, reported_total=None,
         # Your own accounts, so pass 2 can recognise a transfer between them even
         # when the matching leg is outside the fetched window. The ledger
         # remembers these by opaque key, which survives a rename.
-        own = [a['last4'] for a in ledger.known_accounts().values() if a.get('last4')]
+        known = ledger.known_accounts()
+        own = [a['last4'] for a in known.values() if a.get('last4')]
+        if 'Account ID Key' in transactions.columns:
+            # Show each account under its current name, so a rename does not split
+            # one account's history in two.
+            names = {key: a['name'] for key, a in known.items() if a.get('name')}
+            transactions = transactions.assign(Account=transactions['Account ID Key']
+                                               .map(names).fillna(transactions['Account']))
         transactions = classify.reconcile_transfers(
             classify.classify_frame(transactions),
             own_accounts=own,
@@ -66,12 +74,18 @@ def build_portfolio(holdings, transactions=None, cash=0.0, reported_total=None,
 
     cash_flows = classify.get_cash_flows(transactions)
     income = classify.get_income(transactions)
+    unplaced = ()
+    if splits is None:
+        splits, unplaced = split_history.collect(
+            transactions, holdings, prices.load()['splits'])
+    fetched_at = fetched_at or datetime.datetime.now().isoformat()
     report = analytics.PortfolioAnalytics(
-        holdings, transactions, cash_flows, splits=splits
+        holdings, transactions, cash_flows, splits=splits,
+        as_of=fetched_at, unplaced_splits=unplaced,
     ).generate_full_report()
 
     return {
-        'fetched_at': fetched_at or datetime.datetime.now().isoformat(),
+        'fetched_at': fetched_at,
         'holdings': holdings,
         'transactions': transactions,
         'cash_flows': cash_flows,

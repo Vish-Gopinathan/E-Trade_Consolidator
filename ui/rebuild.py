@@ -14,6 +14,7 @@ own date controls does not invalidate the other page's cache on every rerun.
 """
 
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -23,6 +24,9 @@ import streamlit as st
 from portfolio import history as ph
 from portfolio import symbols as sr
 from portfolio.storage import prices as ps
+
+
+_OUTAGE_RETRY_SECONDS = 120
 
 
 @dataclass
@@ -75,7 +79,12 @@ def daily_history(portfolio: dict, resolution: Resolution, start: date, end: dat
         portfolio.get('fetched_at', ''), str(start), str(end),
         len(resolution.trades), json.dumps(resolution.manual_map, sort_keys=True),
     )
-    if st.session_state.get(f'{key}_signature') == signature:
+    # A rebuild that ran during a price outage is reused only briefly, so the
+    # page recovers by itself without retrying on every click.
+    retry_at = st.session_state.get(f'{key}_retry_at')
+    if (st.session_state.get(f'{key}_signature') == signature
+            and (retry_at is None or time.monotonic() < retry_at)):
+        _warn_of_outage(st.session_state.get(f'{key}_failed'))
         return st.session_state[f'{key}_result'], st.session_state[f'{key}_store']
 
     symbols = sorted(
@@ -88,6 +97,7 @@ def daily_history(portfolio: dict, resolution: Resolution, start: date, end: dat
             symbols, start, anchor,
             progress=lambda f, m: bar.progress(min(f, 1.0), text=m),
         )
+        failed = store.get('fetch_failed') or []
         store = ps.ensure_metadata(
             symbols, progress=lambda f, m: bar.progress(min(f, 1.0), text=m),
         )
@@ -99,7 +109,23 @@ def daily_history(portfolio: dict, resolution: Resolution, start: date, end: dat
     st.session_state[f'{key}_signature'] = signature
     st.session_state[f'{key}_result'] = result
     st.session_state[f'{key}_store'] = store
+    st.session_state[f'{key}_failed'] = failed
+    st.session_state[f'{key}_retry_at'] = (
+        time.monotonic() + _OUTAGE_RETRY_SECONDS if failed else None)
+    _warn_of_outage(failed)
     return result, store
+
+
+def _warn_of_outage(failed) -> None:
+    """Say when prices could not be updated; stale ones look just like fresh ones."""
+    if failed:
+        st.warning(
+            f'Prices could not be updated for {len(failed)} symbol(s): '
+            f'{", ".join(failed)}. The last stored price is used for them where there '
+            'is one, so recent values and returns below may be wrong. Reload in a few '
+            'minutes to try again.',
+            icon='⚠️',
+        )
 
 
 def invalidate(key: str) -> None:

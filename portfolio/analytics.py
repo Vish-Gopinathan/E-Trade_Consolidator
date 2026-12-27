@@ -76,10 +76,17 @@ class PortfolioAnalytics:
             usual case, since the dashboard fetches from 2000 by default. Pass a
             real figure (:mod:`portfolio.history` can reconstruct one) when
             analysing a window that starts mid-life.
+        as_of: When the holdings were valued. Returns are measured to this date,
+            not to today: stored data is reopened for weeks, and stretching the
+            period past the valuation made an unchanged balance look like slower
+            growth every day. Defaults to now.
+        unplaced_splits: Descriptions of splits that could not be tied to a
+            symbol, so the realised-P&L caption can say so.
     """
 
     def __init__(self, consolidated_df, transactions_df=None, cash_flows_df=None,
-                 beginning_market_value=0.0, splits=None):
+                 beginning_market_value=0.0, splits=None,
+                 as_of=None, unplaced_splits=()):
         from portfolio import classify  # local import keeps the module import-light
 
         self.beginning_market_value = float(beginning_market_value or 0.0)
@@ -88,6 +95,10 @@ class PortfolioAnalytics:
         #: factor is 1.0 — correct for any symbol that has not split, and stated
         #: in the basis string when it matters.
         self.splits = splits or {}
+        self.unplaced_splits = tuple(unplaced_splits)
+        self.as_of = pd.Timestamp(as_of) if as_of else pd.Timestamp.now()
+        if self.as_of.tzinfo is not None:
+            self.as_of = self.as_of.tz_localize(None)
         holdings = consolidated_df if consolidated_df is not None else pd.DataFrame()
         self.holdings = holdings[holdings['Symbol'] != 'CASH'].copy() if len(holdings) else holdings
         cash_rows = holdings[holdings['Symbol'] == 'CASH']['Market Value'] if len(holdings) else []
@@ -155,16 +166,17 @@ class PortfolioAnalytics:
         # Money-weighted annual rate. Deposit-adjusted return says how much was
         # made; this says how fast, which is the only form comparable to a
         # savings rate or an index.
+        dates = pd.to_datetime(flows['Date'])
+        period_end = max(self.as_of, dates.max())
         annual = returns.annualised_return(
-            zip(flows['Date'], flows['Total Value']), portfolio_value
+            zip(flows['Date'], flows['Total Value']), portfolio_value, as_of=period_end,
         )
         result[schema.ANNUALISED_RETURN_PCT] = annual['rate_pct']
         result[schema.ANNUALISED_RETURN_BASIS] = annual['basis']
 
         net_flow = float(flows['Total Value'].sum())
-        dates = pd.to_datetime(flows['Date'])
         period_start = dates.min()
-        total_days = max((pd.Timestamp.now() - period_start).days, 1)
+        total_days = max((period_end - period_start).days, 1)
         weights = (total_days - (dates - period_start).dt.days) / total_days
         weighted_flow = float((flows['Total Value'] * weights).sum())
 
@@ -500,13 +512,17 @@ class PortfolioAnalytics:
         )
         return round(float(gain[gain > 0].sum()), 2), round(float(gain[gain < 0].sum()), 2)
 
-    @staticmethod
-    def _realized_basis(realized: dict) -> str:
+    def _realized_basis(self, realized: dict) -> str:
         """Plain-language statement of what the realised figure rests on."""
         basis = (
             f'FIFO matching over {realized["sell_count"]} sale(s); '
             'shares are matched oldest-buy-first and adjusted for splits.'
         )
+        if self.unplaced_splits:
+            basis += (
+                ' **Not adjusted for:** ' + '; '.join(self.unplaced_splits)
+                + ' — the stock could not be identified, so gains on it may be wrong.'
+            )
         if realized['unmatched']:
             symbols = ', '.join(realized['unmatched'])
             basis += (

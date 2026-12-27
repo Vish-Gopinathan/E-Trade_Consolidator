@@ -1,7 +1,8 @@
 """
 Batch export from the terminal.
 
-Pulls holdings and transactions for a date range and writes two Excel workbooks.
+Pulls holdings and transactions, adds the transactions to the same ledger the
+dashboard uses, and writes two Excel workbooks covering everything in it.
 The dashboard (``streamlit run app.py``) does the same work interactively; this
 entry point exists for scripted or scheduled runs.
 
@@ -15,8 +16,8 @@ import os
 
 import pandas as pd
 
-from portfolio import analytics, classify, etrade, excel, schema
-from portfolio.storage import accounts as account_map_store
+from portfolio import build, etrade, excel, schema
+from portfolio.storage import ledger
 
 
 def parse_args():
@@ -24,12 +25,12 @@ def parse_args():
     parser.add_argument(
         '--start', type=datetime.date.fromisoformat, metavar='YYYY-MM-DD',
         default=datetime.date(2000, 1, 1),
-        help='Start of transaction history. The default reaches back past account '
-             'opening, which is what makes the deposit-adjusted return meaningful.',
+        help='Earliest date to fetch from E*TRADE. The report always covers the '
+             'whole ledger, so older transactions already stored are included.',
     )
     parser.add_argument(
         '--end', type=datetime.date.fromisoformat, metavar='YYYY-MM-DD',
-        default=datetime.date.today(), help='End of transaction history (default: today)',
+        default=datetime.date.today(), help='Latest date to fetch (default: today)',
     )
     parser.add_argument(
         '--output-dir', default='.', metavar='DIR',
@@ -55,31 +56,41 @@ def main():
     print('Fetching accounts and positions...')
     active_accounts, accounts_obj = etrade.fetch_active_accounts(auth_tokens)
 
-    frames, total_cash, total_value = [], 0.0, 0.0
+    frames, balances = [], []
     for key in active_accounts['accountIdKey']:
         frames.append(etrade.get_portfolio(accounts_obj, key))
-        totals = etrade.get_account_totals(accounts_obj, key)
-        total_cash += totals['net_cash']
-        total_value += totals['total_account_value']
+        balances.append(etrade.get_account_totals(accounts_obj, key))
+    total_cash = sum(b['net_cash'] for b in balances)
+    total_value = sum(b['total_account_value'] for b in balances)
 
     combined = pd.concat([f for f in frames if not f.empty], ignore_index=True)
     holdings = etrade.consolidate_holdings(combined, cash=total_cash)
-    summary = etrade.portfolio_summary(holdings, cash=total_cash)
 
     print(f'Fetching transactions from {args.start} to {args.end}...')
-    transactions = etrade.get_all_consolidated_transactions(
-        accounts_obj, active_accounts, args.start, args.end,
-        account_map=account_map_store.load(),
+    failures = []
+    fetched = etrade.get_all_consolidated_transactions(
+        accounts_obj, active_accounts, args.start, args.end, failures=failures,
     )
-    cash_flows = classify.get_cash_flows(transactions)
-    income = classify.get_income(transactions)
-
-    report = analytics.PortfolioAnalytics(holdings, transactions, cash_flows).generate_full_report()
+    ledger.remember_accounts([
+        {
+            'account_id_key': account['accountIdKey'],
+            'account_id': account.get('accountId'),
+            'account_name': account.get('accountName'),
+        }
+        for _, account in active_accounts.iterrows()
+    ])
+    portfolio = build.build_portfolio(
+        holdings, ledger.merge(fetched), cash=total_cash, reported_total=total_value,
+        account_balances=[
+            {k: v for k, v in b.items() if k != 'raw_computed'} for b in balances
+        ],
+    )
+    report = portfolio['analytics_report']
 
     os.makedirs(args.output_dir, exist_ok=True)
     today = datetime.date.today().isoformat()
     excel.export_to_excel(
-        holdings, transactions, cash_flows, income,
+        holdings, portfolio['transactions'], portfolio['cash_flows'], portfolio['income'],
         output=os.path.join(args.output_dir, f'portfolio_consolidated_{today}.xlsx'),
     )
     excel.export_analytics_to_excel(
@@ -87,7 +98,12 @@ def main():
         output=os.path.join(args.output_dir, f'portfolio_analytics_{today}.xlsx'),
     )
 
-    _print_summary(summary, report, total_value, total_cash)
+    _print_summary(portfolio['summary'], report, total_value, total_cash)
+    if failures:
+        print('\n  ! Some transaction requests failed, so these dates may be incomplete:')
+        for failure in failures:
+            print(f'      {failure}')
+        raise SystemExit(2)
 
 
 def _print_summary(summary, report, reported_total, cash):

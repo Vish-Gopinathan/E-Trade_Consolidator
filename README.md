@@ -8,7 +8,8 @@ over the last three months with deposits and withdrawals divided out, where the
 portfolio is concentrated, what it was worth on any past day, and whether selling
 was the right call.
 
-Runs locally against your own account. No portfolio data is ever sent anywhere.
+Runs locally against your own account. Portfolio data stays on your machine unless
+you configure a private database to hold it (see [Privacy](#privacy)).
 
 ---
 
@@ -100,7 +101,11 @@ pytest
 ## Privacy
 
 `data/` holds real holdings, cost basis and transaction history, and is
-gitignored. Nothing is written to any remote. Snapshots are local files you
+gitignored. The one exception is optional: with `SUPABASE_DB_URL` set, transactions,
+holdings and account balances are stored in that database instead, so they survive
+on a host that loses its files. On Supabase, also enable row-level security on every
+table; without it, anyone holding the project's `anon` key can read them. Stock
+symbols are sent to Yahoo Finance to fetch prices. Snapshots are local files you
 export and import yourself — an earlier version pushed them to this repository
 through the GitHub API, which is public.
 
